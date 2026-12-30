@@ -60,26 +60,25 @@ struct UidLookupResults {
 
 const MTU: u32 = 1350;
 lazy_static! {
-    static ref P2P_RELAY_HOSTNAMES: [&'static str; 12] = [
+    static ref P2P_RELAY_HOSTNAMES: [&'static str; 14] = [
         "p2p.reolink.com",
         "p2p1.reolink.com",
         "p2p2.reolink.com",
         "p2p3.reolink.com",
-        "p2p4.reolink.com",
+        // p2p4.reolink.com is retired and resolves to 127.0.0.1; skip it.
         "p2p5.reolink.com",
         "p2p6.reolink.com",
         "p2p7.reolink.com",
         "p2p8.reolink.com",
-        "p2p9.reolink.com",
+        // p2p9.reolink.com currently resolves to the same address as p2p.reolink.com.
         "p2p10.reolink.com",
         "p2p11.reolink.com",
-        // These following are all currently set to 127.0.0.1
-        // probably reserved for future use
-        // "p2p12.reolink.com",
-        // "p2p13.reolink.com",
-        // "p2p14.reolink.com",
-        // "p2p15.reolink.com",
-        // "p2p16.reolink.com",
+        // p2p12-p2p15 are published by reolink.com authoritative DNS and were live on 2026-12-30.
+        "p2p12.reolink.com",
+        "p2p13.reolink.com",
+        "p2p14.reolink.com",
+        "p2p15.reolink.com",
+        // p2p16.reolink.com still resolves to 127.0.0.1; skip it.
     ];
     /// Maximum wait for a reply
     static ref MAXIMUM_WAIT: Duration = Duration::from_secs(15);
@@ -422,7 +421,9 @@ impl Discoverer {
         let mut addrs = timeout(*MAXIMUM_WAIT, task).await??;
         // Retired reolink p2p hosts (e.g. p2p4) resolve to 127.0.0.1: skip them
         addrs.retain(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified());
-        trace!("Uid lookup to: {:?}", addrs);
+        addrs.sort();
+        addrs.dedup();
+        info!("UID lookup targets: {:?}", addrs);
 
         Ok(addrs
             .drain(..)
@@ -445,8 +446,10 @@ impl Discoverer {
             }),
         };
         trace!("Sending look up {:?}", msg);
-        let (reg, relay, _) = self
-            .retry_send(msg, addr, |bc, addr| match bc {
+        let target = addr;
+        info!("UID lookup query -> {}", target);
+        let lookup = self
+            .retry_send(msg, target, |bc, reply_addr| match bc {
                 UdpDiscovery {
                     tid: _,
                     payload:
@@ -455,15 +458,27 @@ impl Discoverer {
                             relay: Some(relay),
                             ..
                         }),
-                } if valid_addr(&reg) && valid_addr(&relay) => Some((reg, relay, addr)),
+                } if valid_addr(&reg) && valid_addr(&relay) => Some((reg, relay, reply_addr)),
                 _ => None,
             })
-            .await?;
-        trace!("Look up complete");
-        Ok(UidLookupResults {
-            reg: SocketAddr::new(reg.ip.parse()?, reg.port),
-            relay: SocketAddr::new(relay.ip.parse()?, relay.port),
-        })
+            .await;
+        match lookup {
+            Ok((reg, relay, reply_addr)) => {
+                let results = UidLookupResults {
+                    reg: SocketAddr::new(reg.ip.parse()?, reg.port),
+                    relay: SocketAddr::new(relay.ip.parse()?, relay.port),
+                };
+                info!(
+                    "UID lookup reply <- {} (queried {}): reg={} relay={}",
+                    reply_addr, target, results.reg, results.relay
+                );
+                Ok(results)
+            }
+            Err(e) => {
+                warn!("UID lookup no valid reply from {}: {}", target, e);
+                Err(e)
+            }
+        }
     }
 
     /// Register our local ip address with the reolink servers
